@@ -23,13 +23,13 @@ from typing import Sequence
 # ============================== 常用配置 ==============================
 
 # 无参数运行 `python testbench.py` 时执行哪一项。
-ACTIVE_JOB = "image"
+ACTIVE_JOB = "images"
 
 # 在这里修改常用输入路径。
 JOBS: dict[str, tuple[str, str]] = {
     "image": ("image_file", r"E:\门架摄像头视频（抓拍图+视频）\内宜数据20260709\data\images\group1\20260612\19\0b83165f55e64448bcb4c0a0cad8bd5c.jpg"),
-    "images": ("image_dir", "images"),
-    "video": ("video_file", "test_video.mp4"),
+    "images": ("image_dir", r"E:\门架摄像头视频（抓拍图+视频）\内宜数据20260709\data\images\group1\20260612\19"),
+    "video": ("video_file", r"E:\门架摄像头视频（抓拍图+视频）\内宜数据20260709\WinNaviData\10.92.161.40\H264\20260708101033045_20260708101533031.avi"),
     "videos": ("video_dir", "test_videos"),
 }
 
