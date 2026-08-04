@@ -6,15 +6,23 @@ readme = "README.md"
 authors = [
     { name = "LIU Tie", email = "tie.liu@foxmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "cython>=3.2.9",
     "imgaug>=0.4.0",
     "lapx>=0.9.4",
     "motmetrics>=1.4.0",
+    "nvidia-cublas==13.0.2.14",
+    "nvidia-cuda-runtime==13.0.88",
+    "nvidia-cudnn-cu13==9.13.0.50",
+    "nvidia-cufft==12.0.0.61",
+    "nvidia-curand==10.4.0.35",
+    "nvidia-cusolver==12.0.4.66",
+    "nvidia-cusparse==12.6.3.3",
     "numpy<2.0",
     "opencv-python<=4.6.0",
     "packaging>=26.2",
+    "paddlepaddle-gpu==3.3.0",
     "pillow>=12.3.0",
     "pyclipper>=1.4.0",
     "pycocotools==2.0.8",
@@ -29,6 +37,24 @@ dependencies = [
     "typeguard>=4.6.0",
     "visualdl>=2.2.0",
 ]
+
+[tool.uv.sources]
+paddlepaddle-gpu = { index = "paddle-cu130" }
+nvidia-cublas = { index = "paddle-cu130" }
+nvidia-cuda-runtime = { index = "paddle-cu130" }
+nvidia-cudnn-cu13 = { index = "paddle-cu130" }
+nvidia-cufft = { index = "paddle-cu130" }
+nvidia-curand = { index = "paddle-cu130" }
+nvidia-cusolver = { index = "paddle-cu130" }
+nvidia-cusparse = { index = "paddle-cu130" }
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[[tool.uv.index]]
+name = "paddle-cu130"
+url = "https://www.paddlepaddle.org.cn/packages/stable/cu130/"
+explicit = true
 
 [project.scripts]
 paddledetection = "paddledetection:main"

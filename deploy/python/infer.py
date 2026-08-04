@@ -995,19 +995,27 @@ def load_predictor(model_dir,
             .format(run_mode, device))
 
     if paddle.__version__ >= '3.0.0' or paddle.__version__ == '0.0.0':
-        model_path = model_dir
-        model_prefix = 'model'
-        infer_param = os.path.join(model_dir, 'model.pdiparams')
-        if not os.path.exists(infer_param):
-            model_prefix = 'inference'
-            if paddle.framework.use_pir_api():
-                infer_model = os.path.join(model_dir, 'inference.pdmodel')
+        # Paddle 3.x exports PIR models as JSON, but it can still load legacy
+        # Paddle 2.x ``*.pdmodel`` files when explicit model/parameter paths
+        # are supplied. Prefer JSON and gracefully fall back to the legacy
+        # format so existing PaddleDetection inference models remain usable.
+        for model_prefix in ('model', 'inference'):
+            json_model = os.path.join(model_dir, model_prefix + '.json')
+            if os.path.exists(json_model):
+                config = Config(model_dir, model_prefix)
+                break
+        else:
+            for model_prefix in ('model', 'inference'):
+                infer_model = os.path.join(model_dir,
+                                           model_prefix + '.pdmodel')
+                infer_params = os.path.join(model_dir,
+                                            model_prefix + '.pdiparams')
+                if os.path.exists(infer_model) and os.path.exists(infer_params):
+                    config = Config(infer_model, infer_params)
+                    break
             else:
-                infer_model = os.path.join(model_dir, 'inference.json')
-            if not os.path.exists(infer_model):
                 raise ValueError(
                     "Cannot find any inference model in dir: {}.".format(model_dir))
-        config = Config(model_path, model_prefix)
 
     else:
         infer_model = os.path.join(model_dir, 'model.pdmodel')
