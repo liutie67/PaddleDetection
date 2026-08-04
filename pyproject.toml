@@ -1,0 +1,38 @@
+[project]
+name = "paddledetection"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "LIU Tie", email = "tie.liu@foxmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "cython>=3.2.9",
+    "imgaug>=0.4.0",
+    "lapx>=0.9.4",
+    "motmetrics>=1.4.0",
+    "numpy<2.0",
+    "opencv-python<=4.6.0",
+    "packaging>=26.2",
+    "pillow>=12.3.0",
+    "pyclipper>=1.4.0",
+    "pycocotools==2.0.8",
+    "pyyaml>=6.0.3",
+    "scikit-learn>=1.9.0",
+    "scipy>=1.17.1",
+    "setuptools>=83.0.0",
+    "shapely>=2.1.2",
+    "sklearn==0.0",
+    "terminaltables>=3.1.10",
+    "tqdm>=4.70.0",
+    "typeguard>=4.6.0",
+    "visualdl>=2.2.0",
+]
+
+[project.scripts]
+paddledetection = "paddledetection:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
