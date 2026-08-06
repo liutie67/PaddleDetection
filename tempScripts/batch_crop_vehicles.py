@@ -72,6 +72,7 @@ MODE_TRANSFORMED = "transformed"
 DEFAULT_IOU_THRESHOLD = 0.8
 DEFAULT_DETECTION_THRESHOLD = 0.8
 DEFAULT_MIN_CROP_SHORT_SIDE = 300
+DEFAULT_INFERENCE_BATCH_SIZE = 8
 LABELS_DIR_NAME = "labels"
 DEFAULT_REPORT_NAME = "vehicle_crop_summary.md"
 
@@ -81,7 +82,7 @@ def _project_path(value: str | os.PathLike[str]) -> Path:
     return path.resolve() if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
 
-def _load_detector_settings() -> tuple[Path, str, int]:
+def _load_detector_settings() -> tuple[Path, str]:
     """读取 testbench.py 指向的 PP-Vehicle 检测配置。"""
     config_path = _project_path(CONFIG)
     if not config_path.is_file():
@@ -93,19 +94,15 @@ def _load_detector_settings() -> tuple[Path, str, int]:
     try:
         det_config = config["DET"]
         model_dir = _project_path(det_config["model_dir"])
-        batch_size = int(det_config["batch_size"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"PP-Vehicle 检测配置不完整: {config_path}") from exc
 
     if not model_dir.is_dir():
         raise FileNotFoundError(f"本地车辆检测模型不存在: {model_dir}")
-    if batch_size < 1:
-        raise ValueError(f"DET.batch_size 必须大于 0，当前值: {batch_size}")
-
     device = DEVICE.upper()
     if device not in {"CPU", "GPU", "XPU", "NPU", "GCU"}:
         raise ValueError(f"testbench.py 中的 DEVICE 不受支持: {DEVICE}")
-    return model_dir, device, batch_size
+    return model_dir, device
 
 
 def _find_images(input_dir: Path) -> list[Path]:
@@ -141,6 +138,100 @@ def _write_image_rgb(output_path: Path, image_rgb: np.ndarray) -> None:
         raise OSError(f"OpenCV 无法编码 {output_path.suffix} 格式")
     with output_path.open("wb") as file:
         file.write(encoded_data.tobytes())
+
+
+def _split_detection_result(
+    result: dict[str, np.ndarray],
+) -> list[dict[str, np.ndarray]]:
+    """根据 boxes_num 将批量检测结果拆成逐图结果。"""
+    boxes = result["boxes"]
+    boxes_num = result["boxes_num"]
+    split_results = []
+    start_index = 0
+    for box_count_value in boxes_num:
+        box_count = int(box_count_value)
+        end_index = start_index + box_count
+        split_results.append(
+            {
+                "boxes": boxes[start_index:end_index],
+                "boxes_num": np.asarray([box_count], dtype=np.int32),
+            }
+        )
+        start_index = end_index
+    if start_index != len(boxes):
+        raise ValueError(
+            f"批量检测结果无法拆分: boxes={len(boxes)}, boxes_num={start_index}"
+        )
+    return split_results
+
+
+def _batched_detection_records(
+    detector: Detector,
+    image_paths: list[Path],
+    batch_size: int,
+    detection_threshold: float,
+):
+    """分批读取和推理，并按原输入顺序返回逐图检测结果。"""
+    batch_count = (len(image_paths) + batch_size - 1) // batch_size
+    for batch_index, batch_start in enumerate(
+        range(0, len(image_paths), batch_size), start=1
+    ):
+        batch_paths = image_paths[batch_start:batch_start + batch_size]
+        print(
+            f"[vehicle-crop] 推理批次 {batch_index}/{batch_count}，"
+            f"图片 {len(batch_paths)} 张"
+        )
+
+        images_by_position: dict[int, np.ndarray] = {}
+        read_errors: dict[int, Exception] = {}
+        inference_images = []
+        for position, image_path in enumerate(batch_paths):
+            try:
+                image_rgb = _read_image_rgb(image_path)
+            except Exception as exc:
+                read_errors[position] = exc
+                continue
+            images_by_position[position] = image_rgb
+            inference_images.append(image_rgb)
+
+        raw_results = []
+        filtered_results = []
+        inference_error = None
+        if inference_images:
+            try:
+                batch_result = detector.predict_image(
+                    inference_images, visual=False
+                )
+                raw_results = _split_detection_result(batch_result)
+                filtered_batch_result = detector.filter_box(
+                    batch_result, detection_threshold
+                )
+                filtered_results = _split_detection_result(filtered_batch_result)
+                if len(raw_results) != len(inference_images):
+                    raise ValueError(
+                        "检测结果图片数与输入批次图片数不一致: "
+                        f"{len(raw_results)} != {len(inference_images)}"
+                    )
+            except Exception as exc:
+                inference_error = exc
+
+        result_index = 0
+        for position, image_path in enumerate(batch_paths):
+            if position in read_errors:
+                yield image_path, None, None, None, read_errors[position]
+                continue
+            image_rgb = images_by_position[position]
+            if inference_error is not None:
+                yield image_path, image_rgb, None, None, inference_error
+                continue
+            yield (
+                image_path,
+                image_rgb,
+                raw_results[result_index],
+                filtered_results[result_index],
+                None,
+            )
+            result_index += 1
 
 
 def _normalize_box(
@@ -611,6 +702,7 @@ def crop_vehicles(
     iou_threshold: float = DEFAULT_IOU_THRESHOLD,
     detection_threshold: float = DEFAULT_DETECTION_THRESHOLD,
     min_crop_short_side: int = DEFAULT_MIN_CROP_SHORT_SIDE,
+    inference_batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
 ) -> dict[str, Any]:
     """检测当前层图片，输出外扩 crop 和源图坐标系下的 YOLO 标注。
 
@@ -635,6 +727,10 @@ def crop_vehicles(
         raise ValueError(
             f"min_crop_short_side 不能小于 0: {min_crop_short_side}"
         )
+    if inference_batch_size < 1:
+        raise ValueError(
+            f"inference_batch_size 必须大于 0: {inference_batch_size}"
+        )
 
     reference_output_path = None
     if mode == MODE_TRANSFORMED:
@@ -658,11 +754,12 @@ def crop_vehicles(
         raise ValueError(f"输入文件夹当前层没有 jpg/jpeg/png/bmp 图片: {input_path}")
 
     output_path.mkdir(parents=True, exist_ok=True)
-    model_dir, device, batch_size = _load_detector_settings()
+    model_dir, device = _load_detector_settings()
 
     print(f"[vehicle-crop] 找到 {len(image_paths)} 张图片")
     print(f"[vehicle-crop] 加载模型: {model_dir}")
     print(f"[vehicle-crop] 设备: {device}，检测阈值: {detection_threshold}")
+    print(f"[vehicle-crop] 推理 batch size: {inference_batch_size}")
     print(f"[vehicle-crop] crop 最短边必须大于: {min_crop_short_side} 像素")
     print(f"[vehicle-crop] 模式: {mode}")
     if mode == MODE_TRANSFORMED:
@@ -673,7 +770,7 @@ def crop_vehicles(
         str(model_dir),
         device=device,
         run_mode="paddle",
-        batch_size=batch_size,
+        batch_size=inference_batch_size,
     )
 
     started_at = time.perf_counter()
@@ -702,7 +799,20 @@ def crop_vehicles(
     crop_short_side_values: list[int] = []
     matched_iou_values: list[float] = []
     variant_stats: dict[str, dict[str, int]] = {}
-    for image_index, image_path in enumerate(image_paths, start=1):
+    detection_records = _batched_detection_records(
+        detector,
+        image_paths,
+        inference_batch_size,
+        detection_threshold,
+    )
+    for image_index, detection_record in enumerate(detection_records, start=1):
+        (
+            image_path,
+            image_rgb,
+            raw_detection_result,
+            detection_result,
+            detection_error,
+        ) = detection_record
         variant_record = None
         if mode == MODE_TRANSFORMED:
             variant = _transformation_variant(image_path.stem)
@@ -723,19 +833,19 @@ def crop_vehicles(
             f"[vehicle-crop] ({image_index}/{len(image_paths)}) "
             f"处理 {image_path.name}"
         )
-        try:
-            image_rgb = _read_image_rgb(image_path)
-            detection_result = detector.predict_image([image_rgb], visual=False)
-            raw_detection_count += len(detection_result["boxes"])
-            detection_result = detector.filter_box(
-                detection_result, detection_threshold
-            )
-        except Exception as exc:
+        if detection_error is not None:
             failure_count += 1
             processing_failure_count += 1
-            print(f"[vehicle-crop] 失败: {image_path} ({exc})", file=sys.stderr)
+            print(
+                f"[vehicle-crop] 失败: {image_path} ({detection_error})",
+                file=sys.stderr,
+            )
             continue
 
+        assert image_rgb is not None
+        assert raw_detection_result is not None
+        assert detection_result is not None
+        raw_detection_count += len(raw_detection_result["boxes"])
         processed_image_count += 1
         threshold_detection_count += len(detection_result["boxes"])
         confidence_values.extend(
@@ -877,7 +987,7 @@ def crop_vehicles(
         "output_dir": str(output_path),
         "model_dir": str(model_dir),
         "device": device,
-        "batch_size": batch_size,
+        "batch_size": inference_batch_size,
         "detection_threshold": detection_threshold,
         "iou_threshold": iou_threshold,
         "min_crop_short_side": min_crop_short_side,
@@ -928,6 +1038,8 @@ if __name__ == "__main__":
     detection_threshold = 0.8
     # 仅导出最短边严格大于该值的 crop，单位为像素。
     min_crop_short_side = 400
+    # RTX 4090 D（24GB）建议从 8 开始，可按显存和吞吐尝试 16。
+    inference_batch_size = 32
     # 汇总报告默认生成在 crop_root 下。
     report_name = DEFAULT_REPORT_NAME
 
@@ -946,6 +1058,7 @@ if __name__ == "__main__":
             mode=MODE_ORIGINAL,
             detection_threshold=detection_threshold,
             min_crop_short_side=min_crop_short_side,
+            inference_batch_size=inference_batch_size,
         )
     )
 
@@ -959,6 +1072,7 @@ if __name__ == "__main__":
                 iou_threshold=DEFAULT_IOU_THRESHOLD,
                 detection_threshold=detection_threshold,
                 min_crop_short_side=min_crop_short_side,
+                inference_batch_size=inference_batch_size,
             )
         )
 
@@ -971,7 +1085,7 @@ if __name__ == "__main__":
             "模型配置": CONFIG,
             "模型目录": summaries[0]["model_dir"],
             "设备": summaries[0]["device"],
-            "检测 batch size": summaries[0]["batch_size"],
+            "推理 batch size": inference_batch_size,
             "模型检测置信度阈值": detection_threshold,
             "crop 最短边阈值（严格大于）": min_crop_short_side,
             "变换图编号匹配 IoU 阈值": DEFAULT_IOU_THRESHOLD,
