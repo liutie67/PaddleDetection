@@ -68,6 +68,7 @@ MODE_ORIGINAL = "original"
 MODE_TRANSFORMED = "transformed"
 DEFAULT_IOU_THRESHOLD = 0.8
 DEFAULT_DETECTION_THRESHOLD = 0.8
+DEFAULT_MIN_CROP_SHORT_SIDE = 300
 LABELS_DIR_NAME = "labels"
 
 
@@ -272,6 +273,7 @@ def crop_vehicles(
     reference_output_dir: str | os.PathLike[str] | None = None,
     iou_threshold: float = DEFAULT_IOU_THRESHOLD,
     detection_threshold: float = DEFAULT_DETECTION_THRESHOLD,
+    min_crop_short_side: int = DEFAULT_MIN_CROP_SHORT_SIDE,
 ) -> dict[str, int]:
     """检测当前层图片，输出外扩 crop 和源图坐标系下的 YOLO 标注。
 
@@ -291,6 +293,10 @@ def crop_vehicles(
     if not 0.0 <= detection_threshold <= 1.0:
         raise ValueError(
             f"detection_threshold 必须在 0 到 1 之间: {detection_threshold}"
+        )
+    if min_crop_short_side < 0:
+        raise ValueError(
+            f"min_crop_short_side 不能小于 0: {min_crop_short_side}"
         )
 
     reference_output_path = None
@@ -320,6 +326,7 @@ def crop_vehicles(
     print(f"[vehicle-crop] 找到 {len(image_paths)} 张图片")
     print(f"[vehicle-crop] 加载模型: {model_dir}")
     print(f"[vehicle-crop] 设备: {device}，检测阈值: {detection_threshold}")
+    print(f"[vehicle-crop] crop 最短边必须大于: {min_crop_short_side} 像素")
     print(f"[vehicle-crop] 模式: {mode}")
     if mode == MODE_TRANSFORMED:
         print(f"[vehicle-crop] 编号匹配 IoU 阈值: {iou_threshold:.0%}")
@@ -361,6 +368,15 @@ def crop_vehicles(
                 print(
                     f"[vehicle-crop] 跳过无效检测框: {image_path.name} {box.tolist()}",
                     file=sys.stderr,
+                )
+                continue
+            crop_height, crop_width = vehicle_crop.shape[:2]
+            crop_short_side = min(crop_width, crop_height)
+            if crop_short_side <= min_crop_short_side:
+                print(
+                    f"[vehicle-crop] 跳过过小 crop: {image_path.name} "
+                    f"{crop_width}x{crop_height}，最短边需大于 "
+                    f"{min_crop_short_side}"
                 )
                 continue
             detected_items.append((box, vehicle_crop, crop_box))
@@ -446,6 +462,8 @@ def crop_vehicles(
 if __name__ == "__main__":
     # 可在这里直接调整模型检测阈值。
     detection_threshold = 0.8
+    # 仅导出最短边严格大于该值的 crop，单位为像素。
+    min_crop_short_side = 400
 
     # 先处理原图并生成基准标注，再处理各变换目录。
     dataset_root = Path(r"C:\Users\imnew\projects\databases\llcom-reid-20260806")
@@ -459,6 +477,7 @@ if __name__ == "__main__":
         output_dir=original_output_dir,
         mode=MODE_ORIGINAL,
         detection_threshold=detection_threshold,
+        min_crop_short_side=min_crop_short_side,
     )
 
     for folder in transformed_folders:
@@ -469,4 +488,5 @@ if __name__ == "__main__":
             reference_output_dir=original_output_dir,
             iou_threshold=DEFAULT_IOU_THRESHOLD,
             detection_threshold=detection_threshold,
+            min_crop_short_side=min_crop_short_side,
         )
