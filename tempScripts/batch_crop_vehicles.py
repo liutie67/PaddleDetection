@@ -188,33 +188,35 @@ def crop_vehicles(
             print(f"[vehicle-crop] 失败: {image_path} ({exc})", file=sys.stderr)
             continue
 
-        vehicle_number = 0
-        for box in detection_result["boxes"]:
-            vehicle_crop, _, _ = expand_crop(
-                image_rgb, box, expand_ratio=EXPAND_RATIO
-            )
-            if vehicle_crop is None or vehicle_crop.size == 0:
-                failure_count += 1
-                print(
-                    f"[vehicle-crop] 跳过无效检测框: {image_path.name} {box.tolist()}",
-                    file=sys.stderr,
-                )
-                continue
+        boxes = detection_result["boxes"]
+        if len(boxes) == 0:
+            continue
 
-            vehicle_number += 1
-            crop_name = (
-                f"{image_path.stem}_vehicle{vehicle_number:03d}{image_path.suffix}"
+        # PaddleDetection 的检测框格式为 [类别 ID, 置信度, xmin, ymin, xmax, ymax]。
+        # 每张图片只裁剪置信度最高的一个检测框。
+        box = max(boxes, key=lambda candidate: float(candidate[1]))
+        vehicle_crop, _, _ = expand_crop(
+            image_rgb, box, expand_ratio=EXPAND_RATIO
+        )
+        if vehicle_crop is None or vehicle_crop.size == 0:
+            failure_count += 1
+            print(
+                f"[vehicle-crop] 跳过无效检测框: {image_path.name} {box.tolist()}",
+                file=sys.stderr,
             )
-            crop_path = output_path / crop_name
-            try:
-                _write_image_rgb(crop_path, vehicle_crop)
-            except Exception as exc:
-                failure_count += 1
-                print(f"[vehicle-crop] 保存失败: {crop_path} ({exc})", file=sys.stderr)
-                continue
+            continue
 
-            crop_count += 1
-            print(f"[vehicle-crop] 已保存: {crop_path}")
+        crop_name = f"{image_path.stem}_vehicle001{image_path.suffix}"
+        crop_path = output_path / crop_name
+        try:
+            _write_image_rgb(crop_path, vehicle_crop)
+        except Exception as exc:
+            failure_count += 1
+            print(f"[vehicle-crop] 保存失败: {crop_path} ({exc})", file=sys.stderr)
+            continue
+
+        crop_count += 1
+        print(f"[vehicle-crop] 已保存: {crop_path}")
 
     summary = {
         "image_count": len(image_paths),
@@ -232,8 +234,11 @@ def crop_vehicles(
 
 if __name__ == "__main__":
     # 直接修改下面两个路径，然后运行本脚本即可。
-    folder = r"\p5_degrade"
-    input_dir = r"C:\Users\imnew\projects\databases\llcom-reid-20260806" + folder
-    output_dir = r"C:\Users\imnew\projects\databases\llcom-reid-20260806\vehicle-crop" + folder
+    folders = ['front_view', 'p0_tone', 'p2_night', 'p3_rain', 'p4_fog', 'p5_degrade']
+    # folder = r"\p5_degrade"
 
-    crop_vehicles(input_dir=input_dir, output_dir=output_dir)
+    for folder in folders:
+        input_dir = r"C:\Users\imnew\projects\databases\llcom-reid-20260806\\" + folder
+        output_dir = r"C:\Users\imnew\projects\databases\llcom-reid-20260806\vehicle-crop\\" + folder
+
+        crop_vehicles(input_dir=input_dir, output_dir=output_dir)
