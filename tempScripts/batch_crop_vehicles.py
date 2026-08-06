@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import os
+import statistics
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +73,7 @@ DEFAULT_IOU_THRESHOLD = 0.8
 DEFAULT_DETECTION_THRESHOLD = 0.8
 DEFAULT_MIN_CROP_SHORT_SIDE = 300
 LABELS_DIR_NAME = "labels"
+DEFAULT_REPORT_NAME = "vehicle_crop_summary.md"
 
 
 def _project_path(value: str | os.PathLike[str]) -> Path:
@@ -229,7 +233,7 @@ def _match_vehicle_numbers(
     detected_boxes: list[tuple[float, float, float, float]],
     reference_boxes: list[tuple[int, int, tuple[float, float, float, float]]],
     iou_threshold: float,
-) -> list[int]:
+) -> tuple[list[int], list[float | None]]:
     """按一对一最大 IoU 匹配基准编号，未匹配框从基准编号之后继续编号。"""
     candidates = []
     for detected_index, detected_box in enumerate(detected_boxes):
@@ -238,31 +242,364 @@ def _match_vehicle_numbers(
             if iou >= iou_threshold:
                 candidates.append((iou, detected_index, vehicle_number))
 
-    assigned: dict[int, int] = {}
+    assigned: dict[int, tuple[int, float | None]] = {}
     used_reference_numbers: set[int] = set()
-    for _, detected_index, vehicle_number in sorted(
+    for iou, detected_index, vehicle_number in sorted(
         candidates, key=lambda item: (-item[0], item[1], item[2])
     ):
         if detected_index in assigned or vehicle_number in used_reference_numbers:
             continue
-        assigned[detected_index] = vehicle_number
+        assigned[detected_index] = (vehicle_number, iou)
         used_reference_numbers.add(vehicle_number)
 
     next_vehicle_number = max(
         (vehicle_number for vehicle_number, _, _ in reference_boxes), default=0
     ) + 1
-    result = []
+    vehicle_numbers = []
+    matched_ious = []
     for detected_index in range(len(detected_boxes)):
         if detected_index not in assigned:
-            assigned[detected_index] = next_vehicle_number
+            assigned[detected_index] = (next_vehicle_number, None)
             next_vehicle_number += 1
-        result.append(assigned[detected_index])
-    return result
+        vehicle_number, matched_iou = assigned[detected_index]
+        vehicle_numbers.append(vehicle_number)
+        matched_ious.append(matched_iou)
+    return vehicle_numbers, matched_ious
 
 
 def _original_stem(transformed_stem: str) -> str:
     """从 ``原图stem__变换名__v001`` 中取出原图 stem。"""
     return transformed_stem.split("__", maxsplit=1)[0]
+
+
+def _transformation_variant(transformed_stem: str) -> str:
+    """从变换图 stem 中取出 ``v001`` 等强度编号。"""
+    suffix = transformed_stem.rsplit("__", maxsplit=1)[-1]
+    return suffix if suffix.startswith("v") and suffix[1:].isdigit() else "unknown"
+
+
+def _increment(mapping: dict[str, int], key: str, amount: int = 1) -> None:
+    mapping[key] = mapping.get(key, 0) + amount
+
+
+def _percentage(numerator: int | float, denominator: int | float) -> str:
+    if denominator == 0:
+        return "-"
+    return f"{numerator / denominator:.2%}"
+
+
+def _describe_values(values: list[float | int]) -> tuple[str, str, str, str, str]:
+    if not values:
+        return ("0", "-", "-", "-", "-")
+    numeric_values = [float(value) for value in values]
+    return (
+        str(len(numeric_values)),
+        f"{min(numeric_values):.3f}",
+        f"{max(numeric_values):.3f}",
+        f"{statistics.mean(numeric_values):.3f}",
+        f"{statistics.median(numeric_values):.3f}",
+    )
+
+
+def _markdown_table(headers: list[str], rows: list[list[Any]]) -> list[str]:
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    lines.extend(
+        "| " + " | ".join(str(value) for value in row) + " |" for row in rows
+    )
+    return lines
+
+
+def write_markdown_report(
+    report_path: str | os.PathLike[str],
+    summaries: list[dict[str, Any]],
+    parameters: dict[str, Any],
+) -> Path:
+    """将整批检测统计写入 Markdown 汇总报告。"""
+    resolved_report_path = _project_path(report_path)
+    resolved_report_path.parent.mkdir(parents=True, exist_ok=True)
+
+    original_summaries = [
+        summary for summary in summaries if summary["mode"] == MODE_ORIGINAL
+    ]
+    transformed_summaries = [
+        summary for summary in summaries if summary["mode"] == MODE_TRANSFORMED
+    ]
+
+    def total(key: str, selected: list[dict[str, Any]] = summaries) -> int:
+        return sum(int(summary.get(key, 0)) for summary in selected)
+
+    original_image_count = total("image_count", original_summaries)
+    transformed_image_count = total("image_count", transformed_summaries)
+    all_image_count = original_image_count + transformed_image_count
+    raw_detection_count = total("raw_detection_count")
+    threshold_detection_count = total("threshold_detection_count")
+    exported_crop_count = total("crop_count")
+    expected_reference_crop_count = total(
+        "expected_reference_crop_count", transformed_summaries
+    )
+    matched_crop_count = total("matched_crop_count", transformed_summaries)
+    missing_crop_count = total("missing_crop_count", transformed_summaries)
+    new_crop_count = total("new_crop_count", transformed_summaries)
+
+    lines = [
+        "# 车辆 Crop 批处理汇总报告",
+        "",
+        f"- 生成时间：`{datetime.now().astimezone().isoformat(timespec='seconds')}`",
+        f"- 报告路径：`{resolved_report_path}`",
+        "",
+        "## 运行参数",
+        "",
+    ]
+    lines.extend(
+        _markdown_table(
+            ["参数", "值"],
+            [[name, f"`{value}`"] for name, value in parameters.items()],
+        )
+    )
+    lines.extend(
+        [
+            "",
+            "## 总体统计",
+            "",
+            f"- 原图数量：**{original_image_count}**",
+            f"- 变换图数量：**{transformed_image_count}**",
+            f"- 总输入图片数：**{all_image_count}**",
+            f"- 阈值过滤前检测框：**{raw_detection_count}**",
+            f"- 达到置信度阈值的检测框：**{threshold_detection_count}** "
+            f"（保留率 {_percentage(threshold_detection_count, raw_detection_count)}）",
+            f"- 因 crop 最短边不足而过滤：**{total('too_small_crop_count')}**",
+            f"- 成功导出的 crop：**{exported_crop_count}**",
+            f"- 原图 crop：**{total('crop_count', original_summaries)}**",
+            f"- 变换图 crop：**{total('crop_count', transformed_summaries)}**",
+            f"- 变换图应匹配的基准 crop 次数：**{expected_reference_crop_count}**",
+            f"- 成功继承原编号的 crop：**{matched_crop_count}** "
+            f"（匹配率 {_percentage(matched_crop_count, expected_reference_crop_count)}）",
+            f"- 丢失 crop：**{missing_crop_count}** "
+            f"（丢失率 {_percentage(missing_crop_count, expected_reference_crop_count)}）",
+            f"- 新增 crop：**{new_crop_count}**",
+            f"- 图片处理失败：**{total('processing_failure_count')}**",
+            f"- crop 写入失败：**{total('crop_write_failure_count')}**",
+            f"- 标注写入失败：**{total('label_write_failure_count')}**",
+            f"- 基准标注读取失败：**{total('reference_label_failure_count')}**",
+            f"- 总耗时：**{sum(float(summary['elapsed_seconds']) for summary in summaries):.2f} 秒**",
+            "",
+            "## 各目录统计",
+            "",
+        ]
+    )
+
+    folder_rows = []
+    for summary in summaries:
+        folder_rows.append(
+            [
+                summary["folder_name"],
+                summary["mode"],
+                summary["image_count"],
+                summary["processed_image_count"],
+                summary["raw_detection_count"],
+                summary["threshold_detection_count"],
+                summary["too_small_crop_count"],
+                summary["eligible_crop_count"],
+                summary["crop_count"],
+                summary["label_file_count"],
+                summary["expected_reference_crop_count"],
+                summary["matched_crop_count"],
+                summary["missing_crop_count"],
+                summary["new_crop_count"],
+                _percentage(summary["crop_count"], summary["image_count"]),
+                f"{summary['elapsed_seconds']:.2f}",
+            ]
+        )
+    lines.extend(
+        _markdown_table(
+            [
+                "目录",
+                "模式",
+                "图片",
+                "成功处理",
+                "原始框",
+                "阈值后框",
+                "尺寸过滤",
+                "合格 crop",
+                "导出 crop",
+                "标注文件",
+                "应匹配",
+                "已匹配",
+                "丢失",
+                "新增",
+                "每图 crop",
+                "耗时(s)",
+            ],
+            folder_rows,
+        )
+    )
+
+    filter_rows = []
+    for summary in summaries:
+        filter_rows.append(
+            [
+                summary["folder_name"],
+                summary["below_threshold_detection_count"],
+                summary["invalid_crop_count"],
+                summary["too_small_crop_count"],
+                summary["no_detection_image_count"],
+                summary["no_eligible_crop_image_count"],
+                summary["processing_failure_count"],
+                summary["crop_write_failure_count"],
+                summary["label_write_failure_count"],
+                summary["reference_label_failure_count"],
+                summary["failure_count"],
+            ]
+        )
+    lines.extend(["", "## 各目录过滤与异常统计", ""])
+    lines.extend(
+        _markdown_table(
+            [
+                "目录",
+                "低置信度过滤",
+                "无效框",
+                "尺寸过滤",
+                "无阈值后框图片",
+                "无合格 crop 图片",
+                "处理失败",
+                "crop 写入失败",
+                "标注写入失败",
+                "基准标注失败",
+                "失败项合计",
+            ],
+            filter_rows,
+        )
+    )
+
+    variant_rows = []
+    for summary in transformed_summaries:
+        for variant, variant_stats in sorted(summary["variant_stats"].items()):
+            variant_rows.append(
+                [
+                    summary["folder_name"],
+                    variant,
+                    variant_stats["image_count"],
+                    variant_stats["eligible_crop_count"],
+                    variant_stats["exported_crop_count"],
+                    variant_stats["expected_reference_crop_count"],
+                    variant_stats["matched_crop_count"],
+                    variant_stats["missing_crop_count"],
+                    variant_stats["new_crop_count"],
+                    _percentage(
+                        variant_stats["matched_crop_count"],
+                        variant_stats["expected_reference_crop_count"],
+                    ),
+                ]
+            )
+    lines.extend(["", "## 各变换强度统计", ""])
+    if variant_rows:
+        lines.extend(
+            _markdown_table(
+                [
+                    "变换目录",
+                    "强度",
+                    "图片",
+                    "合格 crop",
+                    "导出 crop",
+                    "应匹配",
+                    "已匹配",
+                    "丢失",
+                    "新增",
+                    "匹配率",
+                ],
+                variant_rows,
+            )
+        )
+    else:
+        lines.append("本次运行没有变换图统计。")
+
+    distribution_sources = {
+        "检测置信度": [
+            value for summary in summaries for value in summary["confidence_values"]
+        ],
+        "导出候选 crop 宽度（像素）": [
+            value for summary in summaries for value in summary["crop_width_values"]
+        ],
+        "导出候选 crop 高度（像素）": [
+            value for summary in summaries for value in summary["crop_height_values"]
+        ],
+        "导出候选 crop 最短边（像素）": [
+            value
+            for summary in summaries
+            for value in summary["crop_short_side_values"]
+        ],
+        "成功匹配框 IoU": [
+            value for summary in summaries for value in summary["matched_iou_values"]
+        ],
+    }
+    distribution_rows = []
+    for metric, values in distribution_sources.items():
+        count, minimum, maximum, average, median = _describe_values(values)
+        distribution_rows.append([metric, count, minimum, maximum, average, median])
+    lines.extend(["", "## 数值分布", ""])
+    lines.extend(
+        _markdown_table(
+            ["指标", "样本数", "最小值", "最大值", "平均值", "中位数"],
+            distribution_rows,
+        )
+    )
+
+    folder_distribution_rows = []
+    for summary in summaries:
+        confidence_description = _describe_values(summary["confidence_values"])
+        short_side_description = _describe_values(summary["crop_short_side_values"])
+        iou_description = _describe_values(summary["matched_iou_values"])
+        folder_distribution_rows.append(
+            [
+                summary["folder_name"],
+                confidence_description[3],
+                confidence_description[4],
+                short_side_description[3],
+                short_side_description[4],
+                iou_description[3],
+                iou_description[4],
+                f"{summary['crop_count'] / summary['image_count']:.3f}"
+                if summary["image_count"]
+                else "-",
+            ]
+        )
+    lines.extend(["", "## 各目录常用统计量", ""])
+    lines.extend(
+        _markdown_table(
+            [
+                "目录",
+                "平均置信度",
+                "置信度中位数",
+                "平均最短边",
+                "最短边中位数",
+                "平均匹配 IoU",
+                "匹配 IoU 中位数",
+                "平均每图 crop",
+            ],
+            folder_distribution_rows,
+        )
+    )
+
+    lines.extend(
+        [
+            "",
+            "## 统计口径",
+            "",
+            "- **阈值后框**：置信度达到模型检测阈值的检测框。",
+            "- **合格 crop**：检测框有效，且 crop 最短边严格大于最短边阈值。",
+            "- **应匹配**：对每张变换图，基准原图标注中可供匹配的 crop 数量；同一原图的不同 v 版本分别统计。",
+            "- **已匹配**：变换图 crop 与原图 crop 一对一 IoU 达到阈值，并继承原编号。",
+            "- **丢失 crop**：应匹配数量减去已匹配数量，包含未检出、置信度不足、尺寸不足或 IoU 不足。",
+            "- **新增 crop**：变换图中没有达到 IoU 阈值的基准框，使用新的 vehicle 编号。",
+            "- YOLO 标注坐标对应源图坐标系中的外扩 crop 框，格式为 `class x_center y_center width height`。",
+            "",
+        ]
+    )
+    resolved_report_path.write_text("\n".join(lines), encoding="utf-8")
+    return resolved_report_path
 
 
 def crop_vehicles(
@@ -274,7 +611,7 @@ def crop_vehicles(
     iou_threshold: float = DEFAULT_IOU_THRESHOLD,
     detection_threshold: float = DEFAULT_DETECTION_THRESHOLD,
     min_crop_short_side: int = DEFAULT_MIN_CROP_SHORT_SIDE,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """检测当前层图片，输出外扩 crop 和源图坐标系下的 YOLO 标注。
 
     ``original`` 模式按检测结果顺序从 001 开始编号。
@@ -282,7 +619,7 @@ def crop_vehicles(
     否则从原图最大编号之后继续编号。
 
     Returns:
-        包含 ``image_count``、``crop_count`` 和 ``failure_count`` 的统计字典。
+        包含图片、检测框、crop、匹配结果、失败项和数值分布的统计字典。
     """
     input_path = _project_path(input_dir)
     output_path = _project_path(output_dir)
@@ -339,9 +676,49 @@ def crop_vehicles(
         batch_size=batch_size,
     )
 
+    started_at = time.perf_counter()
     crop_count = 0
     failure_count = 0
+    processed_image_count = 0
+    processing_failure_count = 0
+    raw_detection_count = 0
+    threshold_detection_count = 0
+    invalid_crop_count = 0
+    too_small_crop_count = 0
+    eligible_crop_count = 0
+    no_detection_image_count = 0
+    no_eligible_crop_image_count = 0
+    crop_write_failure_count = 0
+    label_file_count = 0
+    label_write_failure_count = 0
+    reference_label_failure_count = 0
+    expected_reference_crop_count = 0
+    matched_crop_count = 0
+    missing_crop_count = 0
+    new_crop_count = 0
+    confidence_values: list[float] = []
+    crop_width_values: list[int] = []
+    crop_height_values: list[int] = []
+    crop_short_side_values: list[int] = []
+    matched_iou_values: list[float] = []
+    variant_stats: dict[str, dict[str, int]] = {}
     for image_index, image_path in enumerate(image_paths, start=1):
+        variant_record = None
+        if mode == MODE_TRANSFORMED:
+            variant = _transformation_variant(image_path.stem)
+            variant_record = variant_stats.setdefault(
+                variant,
+                {
+                    "image_count": 0,
+                    "eligible_crop_count": 0,
+                    "exported_crop_count": 0,
+                    "expected_reference_crop_count": 0,
+                    "matched_crop_count": 0,
+                    "missing_crop_count": 0,
+                    "new_crop_count": 0,
+                },
+            )
+            variant_record["image_count"] += 1
         print(
             f"[vehicle-crop] ({image_index}/{len(image_paths)}) "
             f"处理 {image_path.name}"
@@ -349,13 +726,23 @@ def crop_vehicles(
         try:
             image_rgb = _read_image_rgb(image_path)
             detection_result = detector.predict_image([image_rgb], visual=False)
+            raw_detection_count += len(detection_result["boxes"])
             detection_result = detector.filter_box(
                 detection_result, detection_threshold
             )
         except Exception as exc:
             failure_count += 1
+            processing_failure_count += 1
             print(f"[vehicle-crop] 失败: {image_path} ({exc})", file=sys.stderr)
             continue
+
+        processed_image_count += 1
+        threshold_detection_count += len(detection_result["boxes"])
+        confidence_values.extend(
+            float(box[1]) for box in detection_result["boxes"]
+        )
+        if len(detection_result["boxes"]) == 0:
+            no_detection_image_count += 1
 
         image_height, image_width = image_rgb.shape[:2]
         detected_items = []
@@ -365,6 +752,7 @@ def crop_vehicles(
             )
             if vehicle_crop is None or vehicle_crop.size == 0 or crop_box is None:
                 failure_count += 1
+                invalid_crop_count += 1
                 print(
                     f"[vehicle-crop] 跳过无效检测框: {image_path.name} {box.tolist()}",
                     file=sys.stderr,
@@ -373,6 +761,7 @@ def crop_vehicles(
             crop_height, crop_width = vehicle_crop.shape[:2]
             crop_short_side = min(crop_width, crop_height)
             if crop_short_side <= min_crop_short_side:
+                too_small_crop_count += 1
                 print(
                     f"[vehicle-crop] 跳过过小 crop: {image_path.name} "
                     f"{crop_width}x{crop_height}，最短边需大于 "
@@ -380,9 +769,19 @@ def crop_vehicles(
                 )
                 continue
             detected_items.append((box, vehicle_crop, crop_box))
+            crop_width_values.append(crop_width)
+            crop_height_values.append(crop_height)
+            crop_short_side_values.append(crop_short_side)
+
+        eligible_crop_count += len(detected_items)
+        if variant_record is not None:
+            variant_record["eligible_crop_count"] += len(detected_items)
+        if not detected_items:
+            no_eligible_crop_image_count += 1
 
         if mode == MODE_ORIGINAL:
             vehicle_numbers = list(range(1, len(detected_items) + 1))
+            matched_ious: list[float | None] = [None] * len(detected_items)
         else:
             assert reference_output_path is not None
             reference_label_path = (
@@ -394,6 +793,7 @@ def crop_vehicles(
                 reference_boxes = _load_reference_boxes(reference_label_path)
             except Exception as exc:
                 failure_count += 1
+                reference_label_failure_count += 1
                 print(
                     f"[vehicle-crop] 无法读取基准标注，跳过图片: {image_path.name} ({exc})",
                     file=sys.stderr,
@@ -403,11 +803,28 @@ def crop_vehicles(
                 _normalize_box(crop_box, image_width, image_height)
                 for _, _, crop_box in detected_items
             ]
-            vehicle_numbers = _match_vehicle_numbers(
+            vehicle_numbers, matched_ious = _match_vehicle_numbers(
                 normalized_detected_boxes, reference_boxes, iou_threshold
             )
+            image_matched_count = sum(iou is not None for iou in matched_ious)
+            image_new_count = len(matched_ious) - image_matched_count
+            image_expected_count = len(reference_boxes)
+            image_missing_count = image_expected_count - image_matched_count
+            expected_reference_crop_count += image_expected_count
+            matched_crop_count += image_matched_count
+            new_crop_count += image_new_count
+            missing_crop_count += image_missing_count
+            matched_iou_values.extend(
+                iou for iou in matched_ious if iou is not None
+            )
+            assert variant_record is not None
+            variant_record["expected_reference_crop_count"] += image_expected_count
+            variant_record["matched_crop_count"] += image_matched_count
+            variant_record["missing_crop_count"] += image_missing_count
+            variant_record["new_crop_count"] += image_new_count
 
         yolo_entries = []
+        exported_for_image = 0
         for vehicle_number, (box, vehicle_crop, crop_box) in sorted(
             zip(vehicle_numbers, detected_items), key=lambda item: item[0]
         ):
@@ -428,11 +845,16 @@ def crop_vehicles(
                 _write_image_rgb(crop_path, vehicle_crop)
             except Exception as exc:
                 failure_count += 1
+                crop_write_failure_count += 1
                 print(f"[vehicle-crop] 保存失败: {crop_path} ({exc})", file=sys.stderr)
                 continue
 
             crop_count += 1
+            exported_for_image += 1
             print(f"[vehicle-crop] 已保存: {crop_path}")
+
+        if variant_record is not None:
+            variant_record["exported_crop_count"] += exported_for_image
 
         label_path = output_path / LABELS_DIR_NAME / f"{image_path.stem}.txt"
         try:
@@ -440,21 +862,63 @@ def crop_vehicles(
                 label_path,
                 [line for _, line in sorted(yolo_entries, key=lambda item: item[0])],
             )
+            label_file_count += 1
             print(f"[vehicle-crop] 已保存标注: {label_path}")
         except Exception as exc:
             failure_count += 1
+            label_write_failure_count += 1
             print(f"[vehicle-crop] 标注保存失败: {label_path} ({exc})", file=sys.stderr)
 
-    summary = {
+    elapsed_seconds = time.perf_counter() - started_at
+    summary: dict[str, Any] = {
+        "folder_name": input_path.name,
+        "mode": mode,
+        "input_dir": str(input_path),
+        "output_dir": str(output_path),
+        "model_dir": str(model_dir),
+        "device": device,
+        "batch_size": batch_size,
+        "detection_threshold": detection_threshold,
+        "iou_threshold": iou_threshold,
+        "min_crop_short_side": min_crop_short_side,
+        "expand_ratio": EXPAND_RATIO,
         "image_count": len(image_paths),
+        "processed_image_count": processed_image_count,
+        "processing_failure_count": processing_failure_count,
+        "raw_detection_count": raw_detection_count,
+        "threshold_detection_count": threshold_detection_count,
+        "below_threshold_detection_count": max(
+            0, raw_detection_count - threshold_detection_count
+        ),
+        "invalid_crop_count": invalid_crop_count,
+        "too_small_crop_count": too_small_crop_count,
+        "eligible_crop_count": eligible_crop_count,
+        "no_detection_image_count": no_detection_image_count,
+        "no_eligible_crop_image_count": no_eligible_crop_image_count,
         "crop_count": crop_count,
+        "crop_write_failure_count": crop_write_failure_count,
+        "label_file_count": label_file_count,
+        "label_write_failure_count": label_write_failure_count,
+        "reference_label_failure_count": reference_label_failure_count,
+        "expected_reference_crop_count": expected_reference_crop_count,
+        "matched_crop_count": matched_crop_count,
+        "missing_crop_count": missing_crop_count,
+        "new_crop_count": new_crop_count,
         "failure_count": failure_count,
+        "confidence_values": confidence_values,
+        "crop_width_values": crop_width_values,
+        "crop_height_values": crop_height_values,
+        "crop_short_side_values": crop_short_side_values,
+        "matched_iou_values": matched_iou_values,
+        "variant_stats": variant_stats,
+        "elapsed_seconds": elapsed_seconds,
     }
     print(
         "[vehicle-crop] 完成："
         f"图片 {summary['image_count']} 张，"
         f"车辆 crop {summary['crop_count']} 张，"
-        f"失败 {summary['failure_count']} 项"
+        f"失败 {summary['failure_count']} 项，"
+        f"耗时 {summary['elapsed_seconds']:.2f} 秒"
     )
     return summary
 
@@ -464,6 +928,8 @@ if __name__ == "__main__":
     detection_threshold = 0.8
     # 仅导出最短边严格大于该值的 crop，单位为像素。
     min_crop_short_side = 400
+    # 汇总报告默认生成在 crop_root 下。
+    report_name = DEFAULT_REPORT_NAME
 
     # 先处理原图并生成基准标注，再处理各变换目录。
     dataset_root = Path(r"C:\Users\imnew\projects\databases\llcom-reid-20260806")
@@ -471,22 +937,51 @@ if __name__ == "__main__":
     original_folder = "front_view"
     transformed_folders = ["p0_tone", "p2_night", "p3_rain", "p4_fog", "p5_degrade"]
 
+    summaries = []
     original_output_dir = crop_root / original_folder
-    crop_vehicles(
-        input_dir=dataset_root / original_folder,
-        output_dir=original_output_dir,
-        mode=MODE_ORIGINAL,
-        detection_threshold=detection_threshold,
-        min_crop_short_side=min_crop_short_side,
-    )
-
-    for folder in transformed_folders:
+    summaries.append(
         crop_vehicles(
-            input_dir=dataset_root / folder,
-            output_dir=crop_root / folder,
-            mode=MODE_TRANSFORMED,
-            reference_output_dir=original_output_dir,
-            iou_threshold=DEFAULT_IOU_THRESHOLD,
+            input_dir=dataset_root / original_folder,
+            output_dir=original_output_dir,
+            mode=MODE_ORIGINAL,
             detection_threshold=detection_threshold,
             min_crop_short_side=min_crop_short_side,
         )
+    )
+
+    for folder in transformed_folders:
+        summaries.append(
+            crop_vehicles(
+                input_dir=dataset_root / folder,
+                output_dir=crop_root / folder,
+                mode=MODE_TRANSFORMED,
+                reference_output_dir=original_output_dir,
+                iou_threshold=DEFAULT_IOU_THRESHOLD,
+                detection_threshold=detection_threshold,
+                min_crop_short_side=min_crop_short_side,
+            )
+        )
+
+    report_path = write_markdown_report(
+        crop_root / report_name,
+        summaries,
+        parameters={
+            "数据集根目录": dataset_root,
+            "crop 输出根目录": crop_root,
+            "模型配置": CONFIG,
+            "模型目录": summaries[0]["model_dir"],
+            "设备": summaries[0]["device"],
+            "检测 batch size": summaries[0]["batch_size"],
+            "模型检测置信度阈值": detection_threshold,
+            "crop 最短边阈值（严格大于）": min_crop_short_side,
+            "变换图编号匹配 IoU 阈值": DEFAULT_IOU_THRESHOLD,
+            "crop 外扩比例": EXPAND_RATIO,
+            "原图目录": original_folder,
+            "变换图目录": ", ".join(transformed_folders),
+            "支持的图片格式": ", ".join(sorted(SUPPORTED_IMAGE_SUFFIXES)),
+            "YOLO 标注子目录": LABELS_DIR_NAME,
+            "YOLO 格式": "class x_center y_center width height",
+            "编号匹配方式": "归一化外扩框的一对一最大 IoU 匹配",
+        },
+    )
+    print(f"[vehicle-crop] 汇总报告已保存: {report_path}")
